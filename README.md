@@ -1,4 +1,4 @@
-# 帧糖
+# WebM2GIF
 
 完全运行在浏览器本地的 WebM 批量转 GIF 工具，可直接部署到 Cloudflare Pages。
 

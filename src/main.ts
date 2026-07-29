@@ -14,7 +14,6 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -23,8 +22,20 @@ import {
 
 type ItemStatus = "loading" | "ready" | "converting" | "done" | "error";
 
+type InputSource = {
+  id: string;
+  name: string;
+  kind: "webm" | "zip";
+  size: number;
+  itemIds: string[];
+  loading: boolean;
+  loadProgress: number;
+  error?: string;
+};
+
 type MediaItem = {
   id: string;
+  sourceId: string;
   file: File;
   name: string;
   sourceUrl: string;
@@ -52,6 +63,7 @@ type PendingWorkerRequest = {
 };
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
+const MAX_ITEMS = 200;
 const iconSet = {
   Archive,
   Check,
@@ -66,13 +78,13 @@ const iconSet = {
   Pause,
   Play,
   RotateCcw,
-  Sparkles,
   Trash2,
   Upload,
   X,
 };
 
 const state: {
+  sources: InputSource[];
   items: MediaItem[];
   settings: Settings;
   running: boolean;
@@ -82,10 +94,11 @@ const state: {
   batchToken: number;
   notice: string;
 } = {
+  sources: [],
   items: [],
   settings: {
     maxEdge: 320,
-    fps: 15,
+    fps: 12,
     colors: 128,
     transparent: true,
     background: "#ffffff",
@@ -131,10 +144,11 @@ class GifWorkerClient {
 
   addFrame(pixels: Uint8ClampedArray, delay: number) {
     const requestId = this.nextRequestId++;
-    const rgba = pixels.buffer.slice(
-      pixels.byteOffset,
-      pixels.byteOffset + pixels.byteLength,
-    );
+    const rgba = pixels.byteOffset === 0
+      && pixels.byteLength === pixels.buffer.byteLength
+      && pixels.buffer instanceof ArrayBuffer
+      ? pixels.buffer
+      : pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength) as ArrayBuffer;
     const promise = new Promise<void>((resolve, reject) => {
       this.pending.set(requestId, { resolve: () => resolve(), reject });
     });
@@ -189,6 +203,18 @@ function outputName(name: string) {
   return name.replace(/\.webm$/i, "") + ".gif";
 }
 
+function timestamp(date = new Date()) {
+  const pad = (value: number, length = 2) => String(value).padStart(length, "0");
+  return [
+    pad(date.getFullYear(), 4),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+    pad(date.getHours()),
+    pad(date.getMinutes()),
+    pad(date.getSeconds()),
+  ].join("");
+}
+
 function naturalSort(a: string, b: string) {
   return a.localeCompare(b, "zh-CN", { numeric: true, sensitivity: "base" });
 }
@@ -201,20 +227,43 @@ function doneItems() {
   return state.items.filter((item) => item.status === "done" && item.result);
 }
 
+function itemsForSource(source: InputSource) {
+  const ids = new Set(source.itemIds);
+  return state.items.filter((item) => ids.has(item.id));
+}
+
+function isConvertible(item: MediaItem) {
+  return item.width > 0
+    && item.height > 0
+    && Number.isFinite(item.duration)
+    && item.duration > 0;
+}
+
+function conversionProgress(items = state.items) {
+  const convertible = items.filter(isConvertible);
+  return convertible.length
+    ? Math.round(convertible.reduce((sum, item) => sum + item.progress, 0) / convertible.length)
+    : 0;
+}
+
+function conversionConcurrency() {
+  return Math.min(3, Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
+}
+
 function render() {
   const done = doneItems();
-  const ready = state.items.filter((item) => item.status === "ready" || item.status === "error").length;
-  const totalSourceBytes = state.items.reduce((sum, item) => sum + item.file.size, 0);
-  const overallProgress = state.items.length
-    ? Math.round(state.items.reduce((sum, item) => sum + item.progress, 0) / state.items.length)
-    : 0;
+  const ready = state.items.filter((item) => item.status === "ready").length;
+  const totalSourceBytes = state.sources.reduce((sum, source) => sum + source.size, 0);
+  const overallProgress = conversionProgress();
+  const loadingSources = state.sources.some((source) => source.loading);
+  const hasConvertibleItems = state.items.some(isConvertible);
 
   app.innerHTML = `
     <header class="topbar">
-      <a class="brand" href="/" aria-label="帧糖首页">
-        <span class="brand-mark"><i data-lucide="Sparkles"></i></span>
-        <span>帧糖</span>
-        <span class="brand-subtitle">WebM 转 GIF</span>
+      <a class="brand" href="/" aria-label="WebM2GIF 首页">
+        <span class="brand-mark"><i data-lucide="Images"></i></span>
+        <span class="brand-name">WebM2GIF</span>
+        <span class="brand-subtitle">本地批量转换</span>
       </a>
       <div class="privacy-badge"><i data-lucide="lock-keyhole"></i><span>仅在本机处理</span></div>
     </header>
@@ -223,7 +272,6 @@ function render() {
       <aside class="settings-panel" aria-label="导出设置">
         <div class="panel-heading">
           <div>
-            <span class="eyebrow">EXPORT</span>
             <h1>导出设置</h1>
           </div>
           <button class="icon-button" id="reset-settings" title="恢复默认设置" ${state.running ? "disabled" : ""}>
@@ -280,29 +328,29 @@ function render() {
 
         <div class="settings-summary">
           <div><span>预计采样</span><strong>${Math.ceil(totalDuration() * state.settings.fps)} 帧</strong></div>
-          <div><span>循环</span><strong>永久</strong></div>
+          <div><span>并行任务</span><strong>${conversionConcurrency()} 个</strong></div>
         </div>
       </aside>
 
       <section class="content-panel">
         <div class="content-header">
           <div>
-            <span class="eyebrow">QUEUE</span>
             <h2>转换队列</h2>
           </div>
           <div class="queue-stats" aria-label="队列统计">
-            <span><strong>${state.items.length}</strong> 个文件</span>
+            <span><strong>${state.sources.length}</strong> 个任务</span>
+            <span>${state.items.length} 个素材</span>
             <span>${formatBytes(totalSourceBytes)}</span>
             ${state.running ? `<span class="progress-stat">${overallProgress}%</span>` : ""}
           </div>
         </div>
 
-        <div class="drop-zone ${state.dragActive ? "drag-active" : ""} ${state.items.length ? "compact" : ""}" id="drop-zone" tabindex="0" role="button" aria-label="添加 ZIP 或 WebM 文件">
+        <div class="drop-zone ${state.dragActive ? "drag-active" : ""} ${state.sources.length ? "compact" : ""}" id="drop-zone" tabindex="0" role="button" aria-label="添加 ZIP 或 WebM 文件">
           <input id="file-input" type="file" accept=".zip,.webm,video/webm,application/zip" multiple hidden />
           <div class="drop-icon"><i data-lucide="Upload"></i></div>
           <div class="drop-copy">
-            <strong>${state.items.length ? "继续添加文件" : "拖入 ZIP 或 WebM"}</strong>
-            <span>${state.items.length ? "支持追加多个文件" : "支持批量选择与嵌套目录"}</span>
+            <strong>${state.sources.length ? "继续添加文件" : "拖入 ZIP 或 WebM"}</strong>
+            <span>${state.sources.length ? "ZIP 将作为单个任务显示" : "支持批量选择与嵌套目录"}</span>
           </div>
           <button class="secondary-button" id="browse-button" ${state.running ? "disabled" : ""}>
             <i data-lucide="folder-open"></i><span>选择文件</span>
@@ -311,13 +359,13 @@ function render() {
 
         ${state.notice ? `<div class="notice"><i data-lucide="circle-alert"></i><span>${escapeHtml(state.notice)}</span><button id="dismiss-notice" title="关闭"><i data-lucide="X"></i></button></div>` : ""}
 
-        ${state.items.length ? `
+        ${state.sources.length ? `
           <div class="queue-toolbar">
             <span>${done.length ? `已完成 ${done.length} / ${state.items.length}` : `${ready} 个文件已就绪`}</span>
-            <button class="text-button" id="clear-all" ${state.running ? "disabled" : ""}><i data-lucide="Trash2"></i><span>清空</span></button>
+            <button class="text-button" id="clear-all" ${state.running || loadingSources ? "disabled" : ""}><i data-lucide="Trash2"></i><span>清空</span></button>
           </div>
           <div class="media-grid">
-            ${state.items.map(renderItem).join("")}
+            ${state.sources.map(renderSource).join("")}
           </div>
         ` : `
           <div class="empty-state">
@@ -344,8 +392,8 @@ function render() {
         <button class="secondary-button" id="download-all" ${done.length ? "" : "disabled"}>
           ${state.preparingZip ? `<i class="spin" data-lucide="loader-circle"></i><span>打包中</span>` : `<i data-lucide="Package"></i><span>下载 ZIP</span>`}
         </button>
-        <button class="primary-button" id="convert-all" ${!state.items.length || state.running || state.items.some((item) => item.status === "loading") ? "disabled" : ""}>
-          <i data-lucide="Play"></i><span>${done.length === state.items.length ? "重新转换" : "全部转换"}</span>
+        <button class="primary-button" id="convert-all" ${!hasConvertibleItems || state.running || loadingSources || state.items.some((item) => item.status === "loading") ? "disabled" : ""}>
+          <i data-lucide="Play"></i><span>${done.length > 0 && done.length === state.items.length ? "重新转换" : "全部转换"}</span>
         </button>
       </div>
     </footer>
@@ -353,6 +401,68 @@ function render() {
 
   mountIcons();
   bindEvents();
+}
+
+function renderSource(source: InputSource) {
+  const items = itemsForSource(source);
+  if (source.kind === "webm") {
+    return items[0] ? renderItem(items[0]) : "";
+  }
+
+  const completed = items.filter((item) => item.status === "done").length;
+  const failed = items.filter((item) => item.status === "error").length;
+  const progress = source.loading ? source.loadProgress : conversionProgress(items);
+  const isConverting = items.some((item) => item.status === "converting")
+    || (state.running && items.some((item) => item.status === "done") && completed < items.length);
+  const isDone = items.length > 0 && completed === items.length;
+  const isSettled = items.length > 0 && completed + failed === items.length;
+
+  let label = `${items.length} 个 WebM`;
+  let icon = "Archive";
+  let statusClass = "ready";
+  if (source.error) {
+    label = "读取失败";
+    icon = "circle-alert";
+    statusClass = "error";
+  } else if (source.loading) {
+    label = `正在读取 ${progress}%`;
+    icon = "loader-circle";
+    statusClass = "converting";
+  } else if (isDone) {
+    label = "已完成";
+    icon = "Check";
+    statusClass = "done";
+  } else if (isSettled && failed) {
+    label = `${completed} / ${items.length} 已完成`;
+    icon = "circle-alert";
+    statusClass = "error";
+  } else if (isConverting) {
+    label = `正在转换 ${progress}%`;
+    icon = "loader-circle";
+    statusClass = "converting";
+  } else if (state.running) {
+    label = "等待转换";
+  }
+
+  return `
+    <article class="archive-card" data-source-id="${source.id}">
+      <div class="archive-icon"><i data-lucide="Archive"></i></div>
+      <div class="archive-body">
+        <div class="archive-heading">
+          <div>
+            <strong title="${escapeHtml(source.name)}">${escapeHtml(source.name)}</strong>
+            <span>${items.length ? `${items.length} 个 WebM · ` : ""}${formatBytes(source.size)}</span>
+          </div>
+          <div class="archive-actions">
+            <span class="archive-status ${statusClass}"><i class="${source.loading || isConverting ? "spin" : ""}" data-lucide="${icon}"></i><span data-source-status>${label}</span></span>
+            <button class="icon-button remove-source" data-remove-source="${source.id}" title="移除 ${escapeHtml(source.name)}" ${state.running || source.loading ? "disabled" : ""}><i data-lucide="X"></i></button>
+          </div>
+        </div>
+        <div class="archive-progress" role="progressbar" aria-label="${escapeHtml(source.name)} 进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}"><span style="width:${progress}%"></span></div>
+        ${source.error ? `<p class="item-error">${escapeHtml(source.error)}</p>` : ""}
+      </div>
+    </article>
+  `;
 }
 
 function renderItem(item: MediaItem) {
@@ -383,7 +493,7 @@ function renderItem(item: MediaItem) {
           ${item.result ? `
             <button class="icon-button download-one" data-download="${item.id}" title="下载 ${escapeHtml(outputName(item.name))}"><i data-lucide="Download"></i></button>
           ` : `
-            <button class="icon-button remove-one" data-remove="${item.id}" title="移除 ${escapeHtml(item.name)}" ${state.running ? "disabled" : ""}><i data-lucide="X"></i></button>
+            <button class="icon-button remove-source" data-remove-source="${item.sourceId}" title="移除 ${escapeHtml(item.name)}" ${state.running ? "disabled" : ""}><i data-lucide="X"></i></button>
           `}
         </div>
         ${item.result ? `<div class="result-size"><span>GIF</span><strong>${formatBytes(item.result.size)}</strong></div>` : ""}
@@ -436,7 +546,7 @@ function bindEvents() {
     });
   });
   document.querySelector("#reset-settings")?.addEventListener("click", () => {
-    state.settings = { maxEdge: 320, fps: 15, colors: 128, transparent: true, background: "#ffffff" };
+    state.settings = { maxEdge: 320, fps: 12, colors: 128, transparent: true, background: "#ffffff" };
     render();
   });
   document.querySelector("#clear-all")?.addEventListener("click", clearAll);
@@ -447,8 +557,8 @@ function bindEvents() {
     state.notice = "";
     render();
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-remove]").forEach((button) => {
-    button.addEventListener("click", () => removeItem(button.dataset.remove!));
+  document.querySelectorAll<HTMLButtonElement>("[data-remove-source]").forEach((button) => {
+    button.addEventListener("click", () => removeSource(button.dataset.removeSource!));
   });
   document.querySelectorAll<HTMLButtonElement>("[data-download]").forEach((button) => {
     button.addEventListener("click", () => downloadOne(button.dataset.download!));
@@ -487,66 +597,147 @@ window.addEventListener("drop", (event) => {
 
 async function addInputFiles(inputs: File[]) {
   state.notice = "";
-  const webmFiles: File[] = [];
+  const jobs: Promise<void>[] = [];
+  const sourceKeys = new Set(state.sources.map((source) => `${source.kind}:${source.name}:${source.size}`));
+  const itemKeys = new Set(state.items.map((item) => `${item.name}:${item.file.size}`));
   let rejected = 0;
 
   for (const input of inputs) {
-    if (/\.webm$/i.test(input.name)) {
-      webmFiles.push(input);
+    const kind = /\.webm$/i.test(input.name) ? "webm" : /\.zip$/i.test(input.name) ? "zip" : null;
+    if (!kind) {
+      rejected += 1;
       continue;
     }
-    if (/\.zip$/i.test(input.name)) {
-      try {
-        const zip = await JSZip.loadAsync(input);
-        const entries = Object.values(zip.files)
-          .filter((entry) => !entry.dir && /\.webm$/i.test(entry.name))
-          .sort((a, b) => naturalSort(a.name, b.name));
-        for (const entry of entries) {
-          const blob = await entry.async("blob");
-          const cleanName = entry.name.split("/").filter(Boolean).pop() || "video.webm";
-          webmFiles.push(new File([blob], cleanName, { type: "video/webm", lastModified: input.lastModified }));
-        }
-        if (!entries.length) rejected += 1;
-      } catch {
-        state.notice = `${input.name} 不是有效的 ZIP 文件`;
-      }
+    const sourceKey = `${kind}:${input.name}:${input.size}`;
+    if (sourceKeys.has(sourceKey)) {
+      rejected += 1;
       continue;
     }
-    rejected += 1;
+    if (kind === "webm" && itemKeys.has(`${input.name}:${input.size}`)) {
+      rejected += 1;
+      continue;
+    }
+    if (kind === "webm" && state.items.length >= MAX_ITEMS) {
+      state.notice = `单次最多处理 ${MAX_ITEMS} 个 WebM 文件`;
+      break;
+    }
+
+    sourceKeys.add(sourceKey);
+    const source: InputSource = {
+      id: crypto.randomUUID(),
+      name: input.name,
+      kind,
+      size: input.size,
+      itemIds: [],
+      loading: true,
+      loadProgress: 0,
+    };
+    state.sources.push(source);
+
+    if (kind === "webm") {
+      itemKeys.add(`${input.name}:${input.size}`);
+      const item = createMediaItem(input, source.id);
+      source.itemIds.push(item.id);
+      state.items.push(item);
+      jobs.push(readSingleSource(source, item));
+    } else {
+      jobs.push(readZipSource(source, input));
+    }
   }
 
-  const existing = new Set(state.items.map((item) => `${item.name}:${item.file.size}`));
-  const unique = webmFiles.filter((file) => {
-    const key = `${file.name}:${file.size}`;
-    if (existing.has(key)) return false;
-    existing.add(key);
-    return true;
-  });
+  state.sources.sort((a, b) => naturalSort(a.name, b.name));
+  render();
 
-  if (state.items.length + unique.length > 200) {
-    state.notice = "单次最多处理 200 个 WebM 文件";
-    unique.length = Math.max(0, 200 - state.items.length);
-  } else if (rejected && !state.notice) {
-    state.notice = "已忽略不支持的文件";
-  }
+  await Promise.all(jobs);
+  state.items.sort((a, b) => naturalSort(a.name, b.name));
+  if (rejected && !state.notice) state.notice = "已忽略重复或不支持的文件";
+  render();
+}
 
-  const added = unique.map((file) => ({
+function createMediaItem(file: File, sourceId: string): MediaItem {
+  return {
     id: crypto.randomUUID(),
+    sourceId,
     file,
     name: file.name,
     sourceUrl: URL.createObjectURL(file),
     width: 0,
     height: 0,
     duration: 0,
-    status: "loading" as ItemStatus,
+    status: "loading",
     progress: 0,
-  }));
-  state.items.push(...added);
-  state.items.sort((a, b) => naturalSort(a.name, b.name));
-  render();
+  };
+}
 
-  await Promise.all(added.map(readMetadata));
-  render();
+async function readSingleSource(source: InputSource, item: MediaItem) {
+  await readMetadata(item);
+  source.loading = false;
+  source.loadProgress = 100;
+}
+
+async function readZipSource(source: InputSource, input: File) {
+  try {
+    const zip = await JSZip.loadAsync(input);
+    const entries = Object.values(zip.files)
+      .filter((entry) => !entry.dir && /\.webm$/i.test(entry.name))
+      .sort((a, b) => naturalSort(a.name, b.name));
+    if (!entries.length) throw new Error("压缩包中没有 WebM 文件");
+
+    for (let index = 0; index < entries.length; index += 1) {
+      if (state.items.length >= MAX_ITEMS) {
+        state.notice = `单次最多处理 ${MAX_ITEMS} 个 WebM 文件，其余文件已跳过`;
+        break;
+      }
+      const entry = entries[index];
+      const blob = await entry.async("blob", ({ percent }) => {
+        source.loadProgress = Math.round(((index + percent / 100) / entries.length) * 72);
+        updateSourceLoadingProgress(source);
+      });
+      if (state.items.length >= MAX_ITEMS) {
+        state.notice = `单次最多处理 ${MAX_ITEMS} 个 WebM 文件，其余文件已跳过`;
+        break;
+      }
+      const cleanName = entry.name.split("/").filter(Boolean).pop() || "video.webm";
+      const file = new File([blob], cleanName, {
+        type: "video/webm",
+        lastModified: input.lastModified,
+      });
+      const item = createMediaItem(file, source.id);
+      source.itemIds.push(item.id);
+      state.items.push(item);
+    }
+
+    const items = itemsForSource(source);
+    if (!items.length) throw new Error("没有可处理的 WebM 文件");
+    source.loadProgress = 75;
+    render();
+    let metadataRead = 0;
+    await Promise.all(items.map(async (item) => {
+      await readMetadata(item);
+      metadataRead += 1;
+      source.loadProgress = 75 + Math.round((metadataRead / items.length) * 25);
+      updateSourceLoadingProgress(source);
+    }));
+    source.loading = false;
+    source.loadProgress = 100;
+    if (items.every((item) => item.status === "error")) {
+      source.error = "压缩包中的 WebM 均无法解码";
+    }
+  } catch (error) {
+    source.loading = false;
+    source.loadProgress = 0;
+    source.error = error instanceof Error ? error.message : "无法读取 ZIP 文件";
+  }
+}
+
+function updateSourceLoadingProgress(source: InputSource) {
+  const card = document.querySelector<HTMLElement>(`.archive-card[data-source-id="${source.id}"]`);
+  const bar = card?.querySelector<HTMLElement>(".archive-progress span");
+  const progress = card?.querySelector<HTMLElement>(".archive-progress");
+  const status = card?.querySelector<HTMLElement>("[data-source-status]");
+  if (bar) bar.style.width = `${source.loadProgress}%`;
+  progress?.setAttribute("aria-valuenow", String(source.loadProgress));
+  if (status) status.textContent = `正在读取 ${source.loadProgress}%`;
 }
 
 async function readMetadata(item: MediaItem) {
@@ -558,18 +749,44 @@ async function readMetadata(item: MediaItem) {
     await waitForEvent(video, "loadedmetadata", "error", 12_000);
     item.width = video.videoWidth;
     item.height = video.videoHeight;
-    item.duration = video.duration;
+    item.duration = Number.isFinite(video.duration) ? video.duration : await detectVideoDuration(video);
     if (!item.width || !item.height || !Number.isFinite(item.duration) || item.duration <= 0) {
       throw new Error("无法读取视频信息");
     }
     item.status = "ready";
   } catch (error) {
+    item.width = 0;
+    item.height = 0;
+    item.duration = 0;
     item.status = "error";
     item.error = error instanceof Error ? error.message : "浏览器无法解码此 WebM";
   } finally {
     video.removeAttribute("src");
     video.load();
   }
+}
+
+function detectVideoDuration(video: HTMLVideoElement) {
+  return new Promise<number>((resolve, reject) => {
+    const timeout = window.setTimeout(() => finish(new Error("无法读取视频时长")), 5_000);
+    const onDurationChange = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) finish(undefined, video.duration);
+    };
+    const finish = (error?: Error, duration?: number) => {
+      window.clearTimeout(timeout);
+      video.removeEventListener("durationchange", onDurationChange);
+      video.removeEventListener("timeupdate", onDurationChange);
+      if (Number.isFinite(video.duration)) video.currentTime = 0;
+      error ? reject(error) : resolve(duration!);
+    };
+    video.addEventListener("durationchange", onDurationChange);
+    video.addEventListener("timeupdate", onDurationChange);
+    try {
+      video.currentTime = Number.MAX_SAFE_INTEGER;
+    } catch {
+      finish(new Error("无法读取视频时长"));
+    }
+  });
 }
 
 function waitForEvent(
@@ -593,12 +810,17 @@ function waitForEvent(
   });
 }
 
-function removeItem(id: string) {
-  const index = state.items.findIndex((item) => item.id === id);
-  if (index < 0) return;
-  const [item] = state.items.splice(index, 1);
-  URL.revokeObjectURL(item.sourceUrl);
-  if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+function removeSource(id: string) {
+  const sourceIndex = state.sources.findIndex((source) => source.id === id);
+  if (sourceIndex < 0) return;
+  const [source] = state.sources.splice(sourceIndex, 1);
+  const itemIds = new Set(source.itemIds);
+  state.items = state.items.filter((item) => {
+    if (!itemIds.has(item.id)) return true;
+    URL.revokeObjectURL(item.sourceUrl);
+    if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+    return false;
+  });
   render();
 }
 
@@ -607,6 +829,7 @@ function clearAll() {
     URL.revokeObjectURL(item.sourceUrl);
     if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
   });
+  state.sources = [];
   state.items = [];
   state.notice = "";
   render();
@@ -629,33 +852,40 @@ async function convertAll() {
     item.resultUrl = undefined;
     item.progress = 0;
     if (item.status !== "loading") {
-      item.status = item.width ? "ready" : "error";
-      if (item.width) item.error = undefined;
+      item.status = isConvertible(item) ? "ready" : "error";
+      if (isConvertible(item)) item.error = undefined;
     }
   });
   render();
 
-  for (const item of state.items) {
-    if (token !== state.batchToken) break;
-    if (!item.width || item.status === "error") continue;
-    item.status = "converting";
-    item.progress = 1;
-    render();
-    try {
-      const result = await convertItem(item, token);
-      if (token !== state.batchToken) break;
-      item.result = result;
-      item.resultUrl = URL.createObjectURL(result);
-      item.status = "done";
-      item.progress = 100;
-    } catch (error) {
-      if (token !== state.batchToken) break;
-      item.status = "error";
-      item.progress = 0;
-      item.error = error instanceof Error ? error.message : "转换失败";
+  const candidates = state.items.filter((item) => isConvertible(item) && item.status !== "error");
+  let nextIndex = 0;
+  const runQueue = async () => {
+    while (token === state.batchToken) {
+      const item = candidates[nextIndex];
+      nextIndex += 1;
+      if (!item) break;
+      item.status = "converting";
+      item.progress = 1;
+      render();
+      try {
+        const result = await convertItem(item, token);
+        if (token !== state.batchToken) break;
+        item.result = result;
+        item.resultUrl = URL.createObjectURL(result);
+        item.status = "done";
+        item.progress = 100;
+      } catch (error) {
+        if (token !== state.batchToken) break;
+        item.status = "error";
+        item.progress = 0;
+        item.error = error instanceof Error ? error.message : "转换失败";
+      }
+      render();
     }
-    render();
-  }
+  };
+  const workerCount = Math.min(conversionConcurrency(), candidates.length);
+  await Promise.all(Array.from({ length: workerCount }, runQueue));
 
   if (token !== state.batchToken) {
     state.items.forEach((item) => {
@@ -690,6 +920,7 @@ async function convertItem(item: MediaItem, token: number) {
   const worker = new GifWorkerClient();
   const frameCount = Math.max(1, Math.ceil(item.duration * state.settings.fps));
   const delay = Math.max(20, Math.round(1000 / state.settings.fps));
+  const pendingFrames: Promise<void>[] = [];
   worker.start(width, height, state.settings);
 
   try {
@@ -705,16 +936,20 @@ async function convertItem(item: MediaItem, token: number) {
       }
       context.drawImage(video, 0, 0, width, height);
       const pixels = context.getImageData(0, 0, width, height).data;
-      await worker.addFrame(pixels, delay);
+      pendingFrames.push(worker.addFrame(pixels, delay));
+      if (pendingFrames.length >= 2) await pendingFrames.shift();
       item.progress = Math.min(96, Math.round(((frame + 1) / frameCount) * 96));
       updateCardProgress(item);
     }
+    await Promise.all(pendingFrames);
+    pendingFrames.length = 0;
     const bytes = await worker.finish();
     const result = new Blob([bytes], { type: "image/gif" });
     await validateGif(result, width, height);
     return result;
   } finally {
     worker.destroy();
+    await Promise.allSettled(pendingFrames);
     video.removeAttribute("src");
     video.load();
   }
@@ -773,9 +1008,18 @@ function updateCardProgress(item: MediaItem) {
   const badge = card?.querySelector<HTMLElement>(".media-status");
   if (bar) bar.style.width = `${item.progress}%`;
   if (badge) badge.lastChild!.textContent = `${item.progress}%`;
-  const allProgress = state.items.length
-    ? Math.round(state.items.reduce((sum, current) => sum + current.progress, 0) / state.items.length)
-    : 0;
+  const source = state.sources.find((candidate) => candidate.id === item.sourceId);
+  if (source?.kind === "zip") {
+    const archive = document.querySelector<HTMLElement>(`.archive-card[data-source-id="${source.id}"]`);
+    const sourceProgress = conversionProgress(itemsForSource(source));
+    const sourceBar = archive?.querySelector<HTMLElement>(".archive-progress span");
+    const sourceProgressElement = archive?.querySelector<HTMLElement>(".archive-progress");
+    const sourceStatus = archive?.querySelector<HTMLElement>("[data-source-status]");
+    if (sourceBar) sourceBar.style.width = `${sourceProgress}%`;
+    sourceProgressElement?.setAttribute("aria-valuenow", String(sourceProgress));
+    if (sourceStatus) sourceStatus.textContent = `正在转换 ${sourceProgress}%`;
+  }
+  const allProgress = conversionProgress();
   document.querySelectorAll<HTMLElement>(".progress-stat").forEach((element) => {
     element.textContent = `${allProgress}%`;
   });
@@ -817,7 +1061,7 @@ async function downloadAll() {
       zip.file(name, item.result!);
     });
     const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
-    downloadBlob(blob, `帧糖-GIF-${new Date().toISOString().slice(0, 10)}.zip`);
+    downloadBlob(blob, `WebM2GIF_${timestamp()}.zip`);
   } catch {
     state.notice = "打包失败，请尝试逐个下载";
   } finally {
