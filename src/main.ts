@@ -1,4 +1,4 @@
-import "./styles.css";
+import "./styles/app.css";
 import JSZip from "jszip";
 import {
   Archive,
@@ -112,7 +112,7 @@ const state: {
 };
 
 class GifWorkerClient {
-  private worker = new Worker(new URL("./gif.worker.ts", import.meta.url), { type: "module" });
+  private worker = new Worker(new URL("./workers/gif.worker.ts", import.meta.url), { type: "module" });
   private nextRequestId = 1;
   private pending = new Map<number, PendingWorkerRequest>();
 
